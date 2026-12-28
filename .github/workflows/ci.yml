@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Demo runs and its gate passes
+        run: |
+          node dist/cli.js demo --out demo-output
+          node dist/cli.js gate demo-output/v2.jsonl --baseline demo-output/v1.jsonl --min-agreement 0.6 --max-rejections 0.05

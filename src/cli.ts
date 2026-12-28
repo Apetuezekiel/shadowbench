@@ -1,0 +1,228 @@
+#!/usr/bin/env node
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { demoAgentV1, demoAgentV2, generateDemoCases } from './demo.js';
+import { evaluateGate } from './gate.js';
+import { readJsonl, writeJsonl } from './io.js';
+import { compareRuns, summarize, type Comparison, type RunSummary } from './metrics.js';
+import { renderReport } from './report.js';
+import { runShadow } from './runner.js';
+import type { Agent, DecisionCase, RunRecord } from './types.js';
+
+const HELP = `shadowbench: run an agent in shadow mode and measure it against people
+
+Usage:
+  shadowbench demo    [--out dir] [--cases n] [--seed n]
+  shadowbench run     --cases cases.jsonl --agent agent.mjs --label v2 --out v2.jsonl
+                      [--concurrency n] [--timeout ms]
+  shadowbench report  run.jsonl [candidate.jsonl] [--cases cases.jsonl] [--out report.html] [--title text]
+  shadowbench gate    run.jsonl [--baseline base.jsonl] [--min-agreement 0.6]
+                      [--max-rejections 0.05] [--min-scored n] [--allow-regression]
+
+An agent module exports a function (default export or "decide") that takes a
+case and returns { pick: <1-based candidate number>, reason: string, ranking?: number[] }.
+`;
+
+const tty = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = (code: string) => (s: string) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
+const bold = c('1');
+const dim = c('2');
+const red = c('31');
+const green = c('32');
+const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
+
+function printSummary(s: RunSummary): void {
+  console.log(
+    `  ${bold(s.label.padEnd(20))} agreement ${bold(pct(s.agreement.rate))} ${dim(`(${s.agreement.hits}/${s.agreement.n}, 95% CI ${pct(s.agreement.ci.low)} to ${pct(s.agreement.ci.high)})`)}` +
+      (s.top3 ? `  top-3 ${pct(s.top3.rate)}` : '') +
+      `  guard rejections ${s.rejections.hits ? red(String(s.rejections.hits)) : '0'}`,
+  );
+}
+
+function printComparison(cmp: Comparison): void {
+  const sign = cmp.diff >= 0 ? '+' : '-';
+  const v = cmp.verdict === 'improved' ? green(cmp.verdict) : cmp.verdict === 'regressed' ? red(cmp.verdict) : cmp.verdict;
+  console.log(
+    `  ${cmp.candidate} vs ${cmp.baseline}: ${bold(`${sign}${Math.abs(cmp.diff * 100).toFixed(1)} points`)} ` +
+      dim(`(95% CI ${(cmp.diffCi.low * 100).toFixed(1)} to ${(cmp.diffCi.high * 100).toFixed(1)}, p ${cmp.pValue < 0.001 ? '< 0.001' : `= ${cmp.pValue.toFixed(3)}`}, ${cmp.paired} paired, ${cmp.fixed.length} fixed, ${cmp.broken.length} broken)`) +
+      `  ${v}`,
+  );
+}
+
+async function loadAgent(path: string): Promise<Agent> {
+  const mod = (await import(pathToFileURL(resolve(path)).href)) as Record<string, unknown>;
+  const fn = (mod.default ?? mod.decide) as Agent | undefined;
+  if (typeof fn !== 'function') throw new Error(`${path} must export a function (default or "decide")`);
+  return fn;
+}
+
+async function cmdDemo(args: string[]): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: { out: { type: 'string', default: 'demo-output' }, cases: { type: 'string' }, seed: { type: 'string' } },
+  });
+  const out = resolve(values.out as string);
+  await mkdir(out, { recursive: true });
+  const opts: { cases?: number; seed?: number } = {};
+  if (values.cases) opts.cases = Number(values.cases);
+  if (values.seed) opts.seed = Number(values.seed);
+  const cases = generateDemoCases(opts);
+  console.log(dim(`Simulated assignment desk: ${cases.length} past decisions, people vs two agent versions.\n`));
+
+  const v1 = await runShadow(cases, demoAgentV1, { label: 'v1 skills only' });
+  const v2 = await runShadow(cases, demoAgentV2, { label: 'v2 + client history' });
+  const s1 = summarize(v1);
+  const s2 = summarize(v2);
+  const cmp = compareRuns(v1, v2);
+  printSummary(s1);
+  printSummary(s2);
+  console.log('');
+  printComparison(cmp);
+
+  const caught = v2.filter((r) => r.guard.code === 'reason_names_other');
+  if (caught[0]) {
+    const r = caught[0];
+    const kase = cases.find((k) => k.id === r.caseId);
+    const name = (id: string | null) => kase?.candidates.find((x) => x.id === id)?.name ?? id;
+    console.log(`\n  ${red('Guard caught')} ${r.caseId}: picked ${bold(String(name(r.agentPickId)))}, but the reason says`);
+    console.log(`    "${r.agent?.reason}"`);
+    console.log(`    ${dim(`Fallback used instead: ${name(r.finalPickId)}`)}`);
+  }
+
+  await writeJsonl(join(out, 'cases.jsonl'), cases);
+  await writeJsonl(join(out, 'v1.jsonl'), v1);
+  await writeJsonl(join(out, 'v2.jsonl'), v2);
+  const html = renderReport({
+    runs: [
+      { summary: s1, records: v1 },
+      { summary: s2, records: v2 },
+    ],
+    comparison: cmp,
+    cases,
+    title: 'Shadow-mode report: assignment desk (simulated)',
+    note: 'Simulated data. The people, clients and both agents are generated by shadowbench demo; no real system or model was involved.',
+  });
+  await writeFile(join(out, 'report.html'), html, 'utf8');
+  console.log(`\n  Wrote ${join(out, 'report.html')} and the run logs beside it.`);
+  return 0;
+}
+
+async function cmdRun(args: string[]): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      cases: { type: 'string' },
+      agent: { type: 'string' },
+      label: { type: 'string' },
+      out: { type: 'string' },
+      concurrency: { type: 'string' },
+      timeout: { type: 'string' },
+    },
+  });
+  if (!values.cases || !values.agent || !values.label || !values.out) {
+    console.error('run needs --cases, --agent, --label and --out');
+    return 2;
+  }
+  const cases = await readJsonl<DecisionCase>(values.cases);
+  const agent = await loadAgent(values.agent);
+  const opts: Parameters<typeof runShadow>[2] = { label: values.label };
+  if (values.concurrency) opts.concurrency = Number(values.concurrency);
+  if (values.timeout) opts.timeoutMs = Number(values.timeout);
+  const records = await runShadow(cases, agent, opts);
+  await writeJsonl(values.out, records);
+  printSummary(summarize(records));
+  return 0;
+}
+
+async function cmdReport(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { cases: { type: 'string' }, out: { type: 'string', default: 'report.html' }, title: { type: 'string' } },
+  });
+  if (positionals.length < 1 || positionals.length > 2) {
+    console.error('report takes one run, or a baseline and a candidate run');
+    return 2;
+  }
+  const logs = await Promise.all(positionals.map((p) => readJsonl<RunRecord>(p)));
+  const runs = logs.map((records) => ({ summary: summarize(records), records }));
+  const input: Parameters<typeof renderReport>[0] = { runs };
+  if (logs.length === 2) input.comparison = compareRuns(logs[0] as RunRecord[], logs[1] as RunRecord[]);
+  if (values.cases) input.cases = await readJsonl<DecisionCase>(values.cases);
+  if (values.title) input.title = values.title;
+  await writeFile(values.out as string, renderReport(input), 'utf8');
+  runs.forEach((r) => printSummary(r.summary));
+  if (input.comparison) printComparison(input.comparison);
+  console.log(`  Wrote ${values.out}`);
+  return 0;
+}
+
+async function cmdGate(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      baseline: { type: 'string' },
+      'min-agreement': { type: 'string' },
+      'max-rejections': { type: 'string' },
+      'min-scored': { type: 'string' },
+      'allow-regression': { type: 'boolean', default: false },
+    },
+  });
+  const [runPath] = positionals;
+  if (!runPath) {
+    console.error('gate needs a run log');
+    return 2;
+  }
+  const records = await readJsonl<RunRecord>(runPath);
+  const summary = summarize(records);
+  const comparison = values.baseline ? compareRuns(await readJsonl<RunRecord>(values.baseline), records) : undefined;
+  const t: Parameters<typeof evaluateGate>[1] = { failOnRegression: !values['allow-regression'] };
+  if (values['min-agreement']) t.minAgreement = Number(values['min-agreement']);
+  if (values['max-rejections']) t.maxRejectionRate = Number(values['max-rejections']);
+  if (values['min-scored']) t.minScored = Number(values['min-scored']);
+  const result = evaluateGate(summary, t, comparison);
+  printSummary(summary);
+  if (comparison) printComparison(comparison);
+  if (result.pass) {
+    console.log(green('  PASS'));
+    return 0;
+  }
+  for (const f of result.failures) console.log(red(`  FAIL: ${f}`));
+  return 1;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const [cmd, ...rest] = argv;
+  switch (cmd) {
+    case 'demo':
+      return cmdDemo(rest);
+    case 'run':
+      return cmdRun(rest);
+    case 'report':
+      return cmdReport(rest);
+    case 'gate':
+      return cmdGate(rest);
+    case undefined:
+    case '-h':
+    case '--help':
+    case 'help':
+      console.log(HELP);
+      return cmd === undefined ? 2 : 0;
+    default:
+      console.error(`unknown command "${cmd}"\n\n${HELP}`);
+      return 2;
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err: unknown) => {
+    console.error(red(`error: ${err instanceof Error ? err.message : String(err)}`));
+    process.exitCode = 2;
+  },
+);

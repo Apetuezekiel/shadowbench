@@ -1,0 +1,37 @@
+# Example: block a prompt or model change that makes the agent agree with
+# people less often. Copy to .github/workflows/ in your own repo and adjust.
+#
+# It replays the same past cases through the current agent and the proposed
+# one, then fails the check if agreement drops by more than chance, if too
+# many picks are rejected by the guard, or if agreement is below a floor.
+name: Agent shadow gate
+on:
+  pull_request:
+    paths: ['agent/**', 'prompts/**']
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Replay past cases through the base branch's agent
+        run: |
+          git worktree add ../base origin/${{ github.base_ref }}
+          npx shadowbench run --cases shadow/cases.jsonl --agent ../base/agent/shadow-agent.mjs --label base --out base.jsonl
+      - name: Replay them through this branch's agent
+        run: npx shadowbench run --cases shadow/cases.jsonl --agent agent/shadow-agent.mjs --label pr --out pr.jsonl
+      - name: Gate
+        run: npx shadowbench gate pr.jsonl --baseline base.jsonl --min-agreement 0.6 --max-rejections 0.02 --min-scored 100
+      - name: Report
+        if: always()
+        run: npx shadowbench report base.jsonl pr.jsonl --out shadow-report.html
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shadow-report
+          path: shadow-report.html

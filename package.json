@@ -1,0 +1,48 @@
+{
+  "name": "shadowbench",
+  "version": "0.1.0",
+  "description": "Run an AI agent in shadow mode beside the people who make the call today. Measure agreement, reject picks whose reason names someone else, and gate prompt changes on replayed cases.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ezekiel Apetu",
+  "keywords": [
+    "ai-agents",
+    "llm",
+    "evals",
+    "shadow-mode",
+    "guardrails",
+    "human-in-the-loop"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "shadowbench": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && vitest run",
+    "demo": "node dist/cli.js demo --out demo-output",
+    "prepack": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  },
+  "packageManager": "pnpm@10.26.0"
+}
