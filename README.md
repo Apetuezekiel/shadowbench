@@ -1,5 +1,7 @@
 # shadowbench
 
+[![CI](https://github.com/Apetuezekiel/shadowbench/actions/workflows/ci.yml/badge.svg)](https://github.com/Apetuezekiel/shadowbench/actions/workflows/ci.yml)
+
 Run an AI agent in **shadow mode** beside the people who make the call today, and find out, with numbers you can defend, whether it is ready to make the call itself.
 
 - **Agreement with confidence intervals.** How often the agent picks what the person picked, with a 95% interval, overall and by segment.
